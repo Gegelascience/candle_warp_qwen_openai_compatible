@@ -80,7 +80,7 @@ struct ChatCompletionRequest {
 }
 
 fn default_model() -> String {
-    "gemma-3-12b-it".to_string()
+    "gemma-3-4b-it".to_string()
 }
 fn default_max_tokens() -> usize {
     512
@@ -167,13 +167,28 @@ fn build_gemma_prompt(messages: &[ChatMessage], tools: &Option<Vec<Tool>>) -> St
     // 1. Si des outils sont fournis, on injecte les instructions système en tête
     if let Some(tool_list) = tools {
         if !tool_list.is_empty() {
-            let tools_json = serde_json::to_string_pretty(tool_list).unwrap_or_default();
+            let mut compact_tools = String::new();
+            for t in tool_list {
+                let desc = t.function.description.as_deref().unwrap_or("");
+                let short_desc: String = desc.chars().take(80).collect();
+                // On extrait uniquement les noms des propriétés requises/disponibles
+                let props = t
+                    .function
+                    .parameters
+                    .as_ref()
+                    .and_then(|p| p.get("properties"))
+                    .and_then(|pr| pr.as_object())
+                    .map(|obj| obj.keys().cloned().collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default();
+
+                compact_tools.push_str(&format!("- {}({}): {}\n", t.function.name, props, short_desc));
+            }
+
             prompt.push_str(&format!(
-                "<start_of_turn>user\nTu as accès aux outils suivants :\n{}\n\n\
-                Si tu dois appeler un outil, réponds EXCLUSIVEMENT avec un objet JSON valide au format :\n\
-                {{\"name\": \"nom_de_l_outil\", \"arguments\": {{...}}}}\n\
-                Sinon, réponds normalement en texte.<end_of_turn>\n",
-                tools_json
+                "<start_of_turn>user\nOutils:\n{}\n\
+                Pour appeler un outil, réponds UNIQUEMENT en JSON : {{\"name\":\"nom\",\"arguments\":{{...}}}}\n\
+                Sinon réponds normalement.<end_of_turn>\n",
+                compact_tools
             ));
         }
     }
@@ -230,9 +245,10 @@ fn try_parse_tool_call(raw_output: &str) -> Option<Vec<ToolCall>> {
         .trim_end_matches("```")
         .trim();
 
+    // Cas 1 : Un seul outil appelé {"name": ..., "arguments": ...}
     if let Ok(parsed) = serde_json::from_str::<ParsedToolCall>(cleaned) {
         return Some(vec![ToolCall {
-            id: format!("call_{}", &Uuid::new_v4().to_string()[..8]),
+            id: format!("call_{}", Uuid::new_v4()),
             call_type: "function".to_string(),
             function: ToolCallFunction {
                 name: parsed.name,
@@ -240,6 +256,26 @@ fn try_parse_tool_call(raw_output: &str) -> Option<Vec<ToolCall>> {
             },
         }]);
     }
+
+    // Cas 2 : Plusieurs outils appelés en parallèle [{"name": ...}, {"name": ...}]
+    if let Ok(parsed_list) = serde_json::from_str::<Vec<ParsedToolCall>>(cleaned) {
+        if !parsed_list.is_empty() {
+            return Some(
+                parsed_list
+                    .into_iter()
+                    .map(|p| ToolCall {
+                        id: format!("call_{}", Uuid::new_v4()),
+                        call_type: "function".to_string(),
+                        function: ToolCallFunction {
+                            name: p.name,
+                            arguments: p.arguments.to_string(),
+                        },
+                    })
+                    .collect(),
+            );
+        }
+    }
+
     None
 }
 
@@ -261,6 +297,8 @@ async fn chat_completions(
     } else {
         Some(req.temperature)
     };
+
+    println!("Requête reçue : {} messages, {} outils", req.messages.len(), req.tools.as_ref().map_or(0, |t| t.len()));
 
     if req.stream {
         // Mode Streaming (SSE)
@@ -396,6 +434,7 @@ fn generate_stream(
     model_name: String,
     tx: mpsc::Sender<Result<Event, Infallible>>,
 ) -> Result<()> {
+    println!("Requête reçue : {}", prompt_text);
     let tokens = state
         .tokenizer
         .encode(prompt_text, false)
@@ -405,10 +444,17 @@ fn generate_stream(
     let eos_token = state.tokenizer.token_to_id("<end_of_turn>").unwrap_or(1);
 
     let mut logits_processor = LogitsProcessor::new(42, temp, Some(0.9));
+    // Vérifier si le client est toujours connecté avant de prendre le verrou
+    if tx.is_closed() {
+        return Ok(());
+    }
     let mut model = state
         .model
         .lock()
         .map_err(|_| anyhow::anyhow!("Mutex lock error"))?;
+    if tx.is_closed() {
+        return Ok(());
+    }
 
     // 1. Premier chunk : annonce du rôle "assistant"
     let first_chunk = ChatCompletionChunk {
@@ -428,9 +474,25 @@ fn generate_stream(
     };
     let _ = tx.blocking_send(Ok(Event::default().data(serde_json::to_string(&first_chunk)?)));
 
-    // 2. Prefill
-    let input = Tensor::new(prompt_tokens.as_slice(), &state.device)?.unsqueeze(0)?;
-    let logits = model.forward(&input, 0)?.squeeze(0)?;
+    println!("Début du prefill ({} tokens)...", prompt_len);
+
+    // 2. Prefill par morceaux de 256 tokens avec heartbeat SSE pour éviter le timeout Archestra
+    let mut pos = 0;
+    let mut last_logits = None;
+    for chunk in prompt_tokens.chunks(256) {
+        // Envoie un commentaire SSE invisible pour réinitialiser le timer de 300s d'Archestra
+        let _ = tx.blocking_send(Ok(Event::default().comment("prefill")));
+
+        let input = Tensor::new(chunk, &state.device)?.unsqueeze(0)?;
+        let logits = model.forward(&input, pos)?;
+        pos += chunk.len();
+        last_logits = Some(logits);
+    }
+
+    println!("Prefill terminé, début de la génération...");
+    let logits = last_logits
+        .ok_or_else(|| anyhow::anyhow!("Prompt vide"))?
+        .squeeze(0)?;
     let mut next_token = logits_processor.sample(&logits)?;
 
     let mut prev_text = String::new();
@@ -450,9 +512,13 @@ fn generate_stream(
             .map_err(anyhow::Error::msg)?;
 
         if buffering_tool {
+            if index % 10 == 0 {
+                let _ = tx.blocking_send(Ok(Event::default().comment("generating")));
+            }
+
             let trimmed = full_text.trim_start();
             // Dès qu'on a assez de caractères pour voir que ce N'EST PAS du JSON (`{` ou ````)
-            if !trimmed.is_empty() && !trimmed.starts_with('{') && !trimmed.starts_with("```") {
+            if !trimmed.is_empty() && !trimmed.starts_with('{') && !trimmed.starts_with('[') && !trimmed.starts_with("```") {
                 // Ce n'est pas un outil : on vide le tampon accumulé et on repasse en streaming normal
                 buffering_tool = false;
                 let chunk = ChatCompletionChunk {
@@ -595,8 +661,9 @@ fn generate_stream(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    println!("Démarrage du serveur OpenAI compatible Gemma 3...");
     let device = Device::Cpu;
-    let model_path = "models/gemma-3-12b-it-q4_0.gguf";
+    let model_path = "models/gemma-3-4b-it-q4_0.gguf";
     let tokenizer_path = "models/tokenizer.json";
     let tokenizer = Tokenizer::from_file(tokenizer_path).map_err(anyhow::Error::msg)?;
     let mut file = File::open(model_path)?;
@@ -607,6 +674,7 @@ async fn main() -> Result<()> {
         tokenizer,
         device,
     });
+    println!("mdel Gemma 3 chargé avec succès !");
     let state_filter = warp::any().map(move || Arc::clone(&state));
     // Endpoint OpenAI : POST /v1/chat/completions
     let chat_route = warp::post()
@@ -619,7 +687,7 @@ async fn main() -> Result<()> {
         warp::reply::json(&serde_json::json!({
         "object": "list",
         "data": [{
-        "id": "gemma-3-12b-it",
+        "id": "gemma-3-4b-it",
         "object": "model",
         "owned_by": "google"
         }]
@@ -628,6 +696,7 @@ async fn main() -> Result<()> {
     let port: u16 = env::var("PORT")
         .unwrap_or_else(|_| "8080".to_string())
         .parse()?;
+    println!("Serveur en écoute sur le port {}...", port);
     warp::serve(chat_route.or(models_route))
         .run(([0, 0, 0, 0], port))
         .await;
